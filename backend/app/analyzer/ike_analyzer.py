@@ -1,10 +1,10 @@
 from pathlib import Path
 
-from scapy.all import rdpcap, UDP, IP, IPv6, load_contrib
+from scapy.all import rdpcap, UDP, load_contrib
 
 load_contrib("ikev2")
 
-from scapy.contrib.ikev2 import (
+from scapy.contrib.ikev2 import (  # noqa: E402
     IKEv2,
     IKEv2_SA,
     IKEv2_Proposal,
@@ -12,42 +12,33 @@ from scapy.contrib.ikev2 import (
     IKEv2_KE,
 )
 
+from app.analyzer.packet_utils import ike_bytes, ip_addresses  # noqa: E402
+
 
 # ============================================================
-# IKEv2 exchange types
+# Exchange types (IKEv1 and IKEv2 values do not overlap)
 # ============================================================
 
 EXCHANGE_TYPES = {
+    # IKEv1
+    2: "Identity Protection (Main Mode)",
+    4: "Aggressive Mode",
+    5: "Informational (IKEv1)",
+    32: "Quick Mode",
+    33: "New Group Mode",
+    # IKEv2
     34: "IKE_SA_INIT",
     35: "IKE_AUTH",
     36: "CREATE_CHILD_SA",
     37: "INFORMATIONAL",
 }
 
+IKEV1_AGGRESSIVE = 4
+RESPONSE_FLAG = 0x20  # R bit in the IKE header flags
 
-# ============================================================
-# Helpers
-# ============================================================
 
 def _get_exchange_name(exchange_type):
-    return EXCHANGE_TYPES.get(
-        exchange_type,
-        f"Unknown ({exchange_type})"
-    )
-
-
-def _get_ip_addresses(packet):
-    """
-    Extract source/destination addresses from IPv4 or IPv6.
-    """
-
-    if IP in packet:
-        return packet[IP].src, packet[IP].dst
-
-    if IPv6 in packet:
-        return packet[IPv6].src, packet[IPv6].dst
-
-    return None, None
+    return EXCHANGE_TYPES.get(exchange_type, f"Unknown ({exchange_type})")
 
 
 def _transform_key(transform):
@@ -62,124 +53,90 @@ def _proposal_key(proposal):
     return (
         proposal.get("proposal_number"),
         proposal.get("protocol"),
-        tuple(
-            _transform_key(transform)
-            for transform in proposal.get("transforms", [])
-        ),
+        tuple(_transform_key(t) for t in proposal.get("transforms", [])),
     )
 
 
 def _add_unique(items, value):
-    """
-    Append value only when it is not already present.
-    """
     if value not in items:
         items.append(value)
 
 
 # ============================================================
-# Extract transforms from an SA
+# IKEv2 payload extraction
 # ============================================================
 
-def _extract_proposals(packet):
+def _extract_proposals(ike):
+    """Walk the SA payload and return a list of proposals."""
+
     proposals = []
 
-    if IKEv2_SA not in packet:
+    if IKEv2_SA not in ike:
         return proposals
 
-    sa = packet[IKEv2_SA]
-
-    current = getattr(sa, "prop", None)
+    current = getattr(ike[IKEv2_SA], "prop", None)
 
     while current:
-
         if isinstance(current, IKEv2_Proposal):
-
-            proposal_info = {
-                "proposal_number": getattr(
-                    current,
-                    "proposal",
-                    None
-                ),
-                "protocol": getattr(
-                    current,
-                    "proto",
-                    None
-                ),
-                "transforms": []
+            proposal = {
+                "proposal_number": getattr(current, "proposal", None),
+                "protocol": getattr(current, "proto", None),
+                "transforms": [],
             }
 
-            transform = getattr(
-                current,
-                "trans",
-                None
-            )
+            transform = getattr(current, "trans", None)
 
             while transform:
-
-                if isinstance(
-                    transform,
-                    IKEv2_Transform
-                ):
-
-                    transform_info = {
+                if isinstance(transform, IKEv2_Transform):
+                    proposal["transforms"].append({
                         "transform_type": getattr(
-                            transform,
-                            "transform_type",
-                            None
-                        ),
+                            transform, "transform_type", None),
                         "transform_id": getattr(
-                            transform,
-                            "transform_id",
-                            None
-                        ),
+                            transform, "transform_id", None),
                         "key_length": getattr(
-                            transform,
-                            "key_length",
-                            None
-                        )
-                    }
+                            transform, "key_length", None),
+                    })
+                transform = getattr(transform, "payload", None)
 
-                    proposal_info[
-                        "transforms"
-                    ].append(
-                        transform_info
-                    )
+            proposals.append(proposal)
 
-                transform = getattr(
-                    transform,
-                    "payload",
-                    None
-                )
-
-            proposals.append(
-                proposal_info
-            )
-
-        current = getattr(
-            current,
-            "payload",
-            None
-        )
+        current = getattr(current, "payload", None)
 
     return proposals
 
 
-# ============================================================
-# Extract DH group from KE payload
-# ============================================================
-
-def _extract_dh_group(packet):
-    if IKEv2_KE not in packet:
+def _extract_dh_group(ike):
+    if IKEv2_KE not in ike:
         return None
+    return getattr(ike[IKEv2_KE], "group", None)
 
-    ke = packet[IKEv2_KE]
 
-    return getattr(
-        ke,
-        "group",
-        None
-    )
+def _empty_result():
+    return {
+        "ike_detected": False,
+        "packet_count": 0,
+        "ike_versions": [],
+        "udp_ports": [],
+        "nat_t_detected": False,
+        "exchange_types": [],
+        "message_ids": [],
+        "directions": [],
+        "packets": [],
+        "proposals": [],
+        "negotiated_proposal": None,
+        "dh_groups": [],
+        "ikev1": {
+            "detected": False,
+            "exchange_modes": [],
+            "aggressive_mode_detected": False,
+        },
+        "child_sa": {
+            "create_child_sa_detected": False,
+            "child_sa_dh_groups": [],
+            "pfs_status": "not_observed",
+            "pfs_evidence": [],
+        },
+    }
 
 
 # ============================================================
@@ -191,370 +148,188 @@ def analyze_ike(file_path: str):
     path = Path(file_path)
 
     if not path.exists():
-        raise FileNotFoundError(
-            f"PCAP file not found: {file_path}"
-        )
+        raise FileNotFoundError(f"PCAP file not found: {file_path}")
 
     packets = rdpcap(str(path))
 
-    # ========================================================
-    # Find IKE packets
-    # ========================================================
-
-    ike_packets = []
-
-    for packet in packets:
-
-        if UDP not in packet:
-            continue
-
-        src_port = packet[UDP].sport
-        dst_port = packet[UDP].dport
-
-        # IKE uses UDP/500.
-        # NAT-T uses UDP/4500.
-        if (
-            src_port in (500, 4500)
-            or dst_port in (500, 4500)
-        ):
-
-            if IKEv2 in packet:
-                ike_packets.append(packet)
-
-    # ========================================================
-    # No IKE detected
-    # ========================================================
-
-    if not ike_packets:
-
-        return {
-            "ike_detected": False,
-            "packet_count": 0,
-            "ike_versions": [],
-            "udp_ports": [],
-            "nat_t_detected": False,
-            "exchange_types": [],
-            "message_ids": [],
-            "directions": [],
-            "packets": [],
-            "proposals": [],
-            "dh_groups": [],
-            "child_sa": {
-                "create_child_sa_detected": False,
-                "child_sa_dh_groups": [],
-                "pfs_evidence": []
-            }
-        }
-
-    # ========================================================
-    # Containers
-    # ========================================================
-
     versions = set()
     ports = set()
-
     proposals = []
+    negotiated_proposal = None
     dh_groups = set()
-
     exchange_types = []
     message_ids = []
     directions = []
     packet_details = []
-
-    # Evidence specifically useful for security assessment
     child_sa_dh_groups = set()
     pfs_evidence = []
 
-    # ========================================================
-    # Analyze each IKE packet
-    # ========================================================
+    ikev1_modes = []
+    ikev1_aggressive = False
+    ike_packet_count = 0
 
-    for packet in ike_packets:
+    for packet in packets:
+
+        raw = ike_bytes(packet)
+
+        if raw is None:
+            continue
+
+        # IKE header: version byte is at offset 17, exchange type at 18
+        major_version = raw[17] >> 4
+        exchange_type = raw[18]
+        flags = raw[19]
+
+        if major_version not in (1, 2):
+            continue
+
+        ike_packet_count += 1
 
         src_port = packet[UDP].sport
         dst_port = packet[UDP].dport
+        ports.update((src_port, dst_port))
 
-        ports.add(src_port)
-        ports.add(dst_port)
-
-        ike = packet[IKEv2]
-
-        versions.add("IKEv2")
-
-        # ----------------------------------------------------
-        # Exchange type
-        # ----------------------------------------------------
-
-        exchange_type = getattr(
-            ike,
-            "exch_type",
-            None
-        )
-
-        exchange_name = _get_exchange_name(
-            exchange_type
-        )
-
-        if exchange_type is not None:
-
-            _add_unique(
-                exchange_types,
-                {
-                    "type": exchange_type,
-                    "name": exchange_name
-                }
-            )
-
-        # ----------------------------------------------------
-        # Message ID
-        # ----------------------------------------------------
-
-        message_id = getattr(
-            ike,
-            "id",
-            None
-        )
-
-        if message_id is not None:
-            message_ids.append(
-                message_id
-            )
-
-        # ----------------------------------------------------
-        # Source / destination
-        # ----------------------------------------------------
-
-        source, destination = _get_ip_addresses(
-            packet
-        )
+        source, destination = ip_addresses(packet)
+        exchange_name = _get_exchange_name(exchange_type)
+        _add_unique(exchange_types,
+                    {"type": exchange_type, "name": exchange_name})
 
         if source is not None:
+            directions.append({"source": source, "destination": destination})
 
-            directions.append({
-                "source": source,
-                "destination": destination
-            })
+        message_id = int.from_bytes(raw[20:24], "big")
+        message_ids.append(message_id)
 
-        # ----------------------------------------------------
-        # Packet information
-        # ----------------------------------------------------
-
-        packet_info = {
+        packet_details.append({
             "source": source,
             "destination": destination,
             "source_port": src_port,
             "destination_port": dst_port,
+            "ike_version": f"IKEv{major_version}",
             "exchange_type": exchange_type,
             "exchange_name": exchange_name,
             "message_id": message_id,
-            "packet_size": len(packet)
-        }
+            "is_response": bool(flags & RESPONSE_FLAG),
+            "packet_size": len(packet),
+        })
 
-        packet_details.append(
-            packet_info
-        )
+        # ----------------------------------------------------
+        # IKEv1: only header-level facts are cleartext/parsed
+        # ----------------------------------------------------
+        if major_version == 1:
+            versions.add("IKEv1")
+            _add_unique(ikev1_modes,
+                        {"type": exchange_type, "name": exchange_name})
+            if exchange_type == IKEV1_AGGRESSIVE:
+                ikev1_aggressive = True
+            continue
 
-        # ====================================================
-        # Extract IKE proposals
-        # ====================================================
+        # ----------------------------------------------------
+        # IKEv2
+        # ----------------------------------------------------
+        versions.add("IKEv2")
 
-        packet_proposals = _extract_proposals(
-            packet
-        )
+        try:
+            ike = IKEv2(raw)
+        except Exception:
+            continue
 
-        proposals.extend(
-            packet_proposals
-        )
+        packet_proposals = _extract_proposals(ike)
+        proposals.extend(packet_proposals)
 
-        # ====================================================
-        # Extract DH / KE group
-        # ====================================================
+        # The responder's IKE_SA_INIT reply contains the single
+        # proposal that was actually selected.
+        if (
+            exchange_type == 34
+            and flags & RESPONSE_FLAG
+            and packet_proposals
+            and negotiated_proposal is None
+        ):
+            negotiated_proposal = packet_proposals[0]
 
-        group = _extract_dh_group(
-            packet
-        )
+        group = _extract_dh_group(ike)
 
         if group is not None:
+            dh_groups.add(str(group))
 
-            dh_groups.add(
-                str(group)
-            )
-
-            # ------------------------------------------------
-            # CREATE_CHILD_SA DH group is important evidence
-            # for PFS analysis.
-            # ------------------------------------------------
-
+            # A KE payload inside CREATE_CHILD_SA is direct PFS evidence.
+            # (This only appears if the exchange is visible in cleartext.)
             if exchange_type == 36:
-
-                child_sa_dh_groups.add(
-                    str(group)
-                )
-
+                child_sa_dh_groups.add(str(group))
                 pfs_evidence.append({
                     "exchange": "CREATE_CHILD_SA",
                     "dh_group": str(group),
+                    "dh_present": True,
                     "source": source,
                     "destination": destination,
-                    "message_id": message_id
+                    "message_id": message_id,
                 })
 
-        # ====================================================
-        # Additional PFS evidence
-        # ====================================================
-
-        if exchange_type == 36:
-
+        elif exchange_type == 36:
             pfs_evidence.append({
                 "exchange": "CREATE_CHILD_SA",
-                "dh_present": group is not None,
-                "message_id": message_id,
+                "dh_present": False,
                 "source": source,
-                "destination": destination
+                "destination": destination,
+                "message_id": message_id,
             })
 
-    # ========================================================
-    # Remove duplicate proposals
-    # ========================================================
+    if ike_packet_count == 0:
+        return _empty_result()
 
+    # --------------------------------------------------------
+    # Deduplicate
+    # --------------------------------------------------------
     unique_proposals = []
-
-    seen_proposals = set()
-
+    seen = set()
     for proposal in proposals:
-
-        key = _proposal_key(
-            proposal
-        )
-
-        if key not in seen_proposals:
-
-            seen_proposals.add(
-                key
-            )
-
-            unique_proposals.append(
-                proposal
-            )
-
-    # ========================================================
-    # Normalize directions
-    # ========================================================
+        key = _proposal_key(proposal)
+        if key not in seen:
+            seen.add(key)
+            unique_proposals.append(proposal)
 
     unique_directions = []
-
-    seen_directions = set()
-
+    seen_dirs = set()
     for direction in directions:
+        key = (direction["source"], direction["destination"])
+        if key not in seen_dirs:
+            seen_dirs.add(key)
+            unique_directions.append(direction)
 
-        key = (
-            direction["source"],
-            direction["destination"]
-        )
+    exchange_numbers = {item["type"] for item in exchange_types}
+    create_child_sa_detected = 36 in exchange_numbers
 
-        if key not in seen_directions:
-
-            seen_directions.add(
-                key
-            )
-
-            unique_directions.append(
-                direction
-            )
-
-    # ========================================================
-    # Normalize message IDs
-    # ========================================================
-
-    unique_message_ids = sorted(
-        set(message_ids)
-    )
-
-    # ========================================================
-    # Detect exchange presence
-    # ========================================================
-
-    exchange_numbers = {
-        item["type"]
-        for item in exchange_types
-    }
-
-    create_child_sa_detected = (
-        36 in exchange_numbers
-    )
-
-    # ========================================================
-    # PFS evidence summary
-    # ========================================================
-
-    if create_child_sa_detected:
-
-        if child_sa_dh_groups:
-
-            pfs_status = "detected"
-
-        else:
-
-            pfs_status = "not_determined"
-
+    if child_sa_dh_groups:
+        pfs_status = "detected"
+    elif create_child_sa_detected:
+        # CREATE_CHILD_SA is normally encrypted; no visible KE payload
+        # does NOT prove PFS is off.
+        pfs_status = "not_determined"
     else:
-
         pfs_status = "not_observed"
 
-    # ========================================================
-    # Return complete IKE analysis
-    # ========================================================
-
     return {
-
         "ike_detected": True,
-
-        "packet_count":
-            len(ike_packets),
-
-        "ike_versions":
-            sorted(versions),
-
-        "udp_ports":
-            sorted(ports),
-
-        "nat_t_detected":
-            4500 in ports,
-
-        "exchange_types":
-            exchange_types,
-
-        "message_ids":
-            unique_message_ids,
-
-        "directions":
-            unique_directions,
-
-        "packets":
-            packet_details,
-
-        "proposals":
-            unique_proposals,
-
-        "dh_groups":
-            sorted(dh_groups),
-
-        # ====================================================
-        # New Child SA / PFS evidence
-        # ====================================================
-
+        "packet_count": ike_packet_count,
+        "ike_versions": sorted(versions),
+        "udp_ports": sorted(ports),
+        "nat_t_detected": 4500 in ports,
+        "exchange_types": exchange_types,
+        "message_ids": sorted(set(message_ids)),
+        "directions": unique_directions,
+        "packets": packet_details,
+        "proposals": unique_proposals,
+        "negotiated_proposal": negotiated_proposal,
+        "dh_groups": sorted(dh_groups),
+        "ikev1": {
+            "detected": "IKEv1" in versions,
+            "exchange_modes": ikev1_modes,
+            "aggressive_mode_detected": ikev1_aggressive,
+        },
         "child_sa": {
-
-            "create_child_sa_detected":
-                create_child_sa_detected,
-
-            "child_sa_dh_groups":
-                sorted(child_sa_dh_groups),
-
-            "pfs_status":
-                pfs_status,
-
-            "pfs_evidence":
-                pfs_evidence
-        }
+            "create_child_sa_detected": create_child_sa_detected,
+            "child_sa_dh_groups": sorted(child_sa_dh_groups),
+            "pfs_status": pfs_status,
+            "pfs_evidence": pfs_evidence,
+        },
     }

@@ -1,225 +1,50 @@
+"""
+Evidence-based security assessment for IKE / ESP analysis results.
+
+Scoring follows the project design document (section 9):
+
+    Score = 100 - sum(severity_weight x confidence_of_finding)   (min 0)
+
+    Critical 30 | High 20 | Medium 10 | Low 5
+    INFO / UNKNOWN findings carry no penalty: a parameter that cannot be
+    determined from the capture is reported, but not treated as a failure.
+
+Bands: 90-100 Strong | 75-89 Acceptable | 50-74 Weak | below 50 Critical
+"""
+
 from app.security.rules import map_transform
+
+SEVERITY_WEIGHTS = {
+    "CRITICAL": 30,
+    "HIGH": 20,
+    "MEDIUM": 10,
+    "LOW": 5,
+}
+
+SEVERITY_ORDER = ["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO", "UNKNOWN"]
+
+# Default severity for a "legacy" transform, per category
+LEGACY_SEVERITY = {
+    "encryption": "LOW",
+    "integrity": "LOW",
+    "prf": "LOW",
+    "dh": "MEDIUM",
+}
+
+CATEGORY_LABELS = {
+    "encryption": "Encryption",
+    "integrity": "Integrity",
+    "prf": "PRF",
+    "dh": "Key Exchange",
+}
 
 
 # ============================================================
 # Helpers
 # ============================================================
 
-def _transform_key(transform):
-    return (
-        transform.get("transform_type"),
-        transform.get("transform_id"),
-        transform.get("key_length"),
-    )
-
-
-def _proposal_key(proposal):
-    transforms = proposal.get("transforms", [])
-
-    return (
-        proposal.get("proposal_number"),
-        proposal.get("protocol"),
-        tuple(
-            _transform_key(transform)
-            for transform in transforms
-        ),
-    )
-
-
-def _unique_proposals(proposals):
-    """
-    Remove duplicate IKE proposals while preserving order.
-    """
-
-    unique = []
-    seen = set()
-
-    for proposal in proposals or []:
-        key = _proposal_key(proposal)
-
-        if key not in seen:
-            seen.add(key)
-            unique.append(proposal)
-
-    return unique
-
-
-def _add_unique_transform(mapped_transforms, mapped):
-    """
-    Add a mapped transform only once.
-    """
-
-    if not mapped:
-        return
-
-    key = (
-        mapped.get("category"),
-        mapped.get("transform_id"),
-        mapped.get("key_length"),
-    )
-
-    for existing in mapped_transforms:
-        existing_key = (
-            existing.get("category"),
-            existing.get("transform_id"),
-            existing.get("key_length"),
-        )
-
-        if existing_key == key:
-            return
-
-    mapped_transforms.append(mapped)
-
-
-def _is_unknown_transform(transform):
-    """
-    Determine whether a mapped transform is unknown.
-    """
-
-    if not transform:
-        return True
-
-    status = str(transform.get("status", "")).lower()
-    name = str(transform.get("name", "")).lower()
-
-    return (
-        status == "unknown"
-        or name.startswith("unknown")
-    )
-
-
-# ============================================================
-# ESP Replay Evidence
-# ============================================================
-
-def _esp_replay_evidence(esp_analysis):
-    """
-    Analyze observable ESP sequence-number behavior.
-
-    Important:
-    Packet capture alone cannot prove that replay protection
-    is enabled at the VPN endpoint.
-
-    It can only provide observable evidence.
-    """
-
-    if not esp_analysis:
-        return {
-            "status": "not_observed",
-            "reason": (
-                "ESP analysis was not provided to the security "
-                "assessment."
-            ),
-        }
-
-    if not esp_analysis.get("esp_detected"):
-        return {
-            "status": "not_observed",
-            "reason": "No ESP traffic was detected.",
-        }
-
-    spis = esp_analysis.get("spis", [])
-
-    if not spis:
-        return {
-            "status": "not_observed",
-            "reason": (
-                "ESP traffic was detected, but no ESP "
-                "sequence-number information was available."
-            ),
-        }
-
-    sequences_by_spi = {}
-
-    for item in spis:
-
-        spi = item.get("spi")
-        sequence = item.get("sequence")
-
-        if spi is None or sequence is None:
-            continue
-
-        try:
-            sequence = int(sequence)
-        except (TypeError, ValueError):
-            continue
-
-        sequences_by_spi.setdefault(spi, []).append(sequence)
-
-    if not sequences_by_spi:
-        return {
-            "status": "not_observed",
-            "reason": (
-                "ESP packets were observed, but sequence numbers "
-                "could not be analyzed."
-            ),
-        }
-
-    analyzed_spis = {}
-    anomalies = []
-
-    for spi, sequences in sequences_by_spi.items():
-
-        analyzed_spis[spi] = sequences
-
-        for previous, current in zip(
-            sequences,
-            sequences[1:]
-        ):
-
-            if current <= previous:
-
-                anomalies.append({
-                    "spi": spi,
-                    "previous_sequence": previous,
-                    "current_sequence": current,
-                    "reason": (
-                        "Sequence number is duplicated or "
-                        "not increasing."
-                    ),
-                })
-
-    if anomalies:
-
-        return {
-            "status": "anomalous",
-            "reason": (
-                "The observed ESP sequence numbers contain "
-                "a duplicate or non-increasing transition. "
-                "This requires further investigation and does "
-                "not by itself prove a replay attack."
-            ),
-            "analyzed_spis": analyzed_spis,
-            "anomalies": anomalies,
-        }
-
-    return {
-        "status": "partially_observed",
-        "reason": (
-            "ESP sequence numbers were observed increasing "
-            "without an obvious duplicate or backward "
-            "transition in the captured packets. This provides "
-            "partial evidence of normal ESP sequence-number "
-            "behavior, but does not prove the complete replay-"
-            "protection configuration."
-        ),
-        "analyzed_spis": analyzed_spis,
-        "anomalies": [],
-    }
-
-
-# ============================================================
-# Finding Helper
-# ============================================================
-
-def _finding(
-    severity,
-    category,
-    title,
-    evidence,
-    explanation,
-    recommendation,
-):
+def _finding(severity, category, title, evidence, explanation,
+             recommendation, confidence=1.0, source="parsed"):
     return {
         "severity": severity,
         "category": category,
@@ -227,870 +52,573 @@ def _finding(
         "evidence": evidence,
         "explanation": explanation,
         "recommendation": recommendation,
+        "confidence": confidence,
+        "source": source,
+    }
+
+
+def _is_unknown(transform):
+    if not transform:
+        return True
+    return (
+        str(transform.get("status", "")).lower() == "unknown"
+        or str(transform.get("name", "")).lower().startswith("unknown")
+    )
+
+
+def _evidence(transform):
+    return {
+        "algorithm": transform.get("name"),
+        "transform_id": transform.get("transform_id"),
+        "key_length": transform.get("key_length"),
+    }
+
+
+def _proposal_key(proposal):
+    return (
+        proposal.get("proposal_number"),
+        proposal.get("protocol"),
+        tuple(
+            (t.get("transform_type"), t.get("transform_id"),
+             t.get("key_length"))
+            for t in proposal.get("transforms", [])
+        ),
+    )
+
+
+def _unique_proposals(proposals):
+    unique, seen = [], set()
+    for proposal in proposals or []:
+        key = _proposal_key(proposal)
+        if key not in seen:
+            seen.add(key)
+            unique.append(proposal)
+    return unique
+
+
+def _select_transforms(proposals):
+    """
+    Map the transforms of the given proposals and keep the first one seen
+    for each category (the most-preferred / the selected one).
+    """
+    selected = {}
+    mapped_all = []
+    seen = set()
+
+    for proposal in proposals:
+        for transform in proposal.get("transforms", []):
+            mapped = map_transform(transform)
+
+            key = (mapped.get("category"), mapped.get("transform_id"),
+                   mapped.get("key_length"))
+            if key not in seen:
+                seen.add(key)
+                mapped_all.append(mapped)
+
+            category = mapped.get("category")
+            if category in CATEGORY_LABELS and category not in selected:
+                selected[category] = mapped
+
+    return selected, mapped_all
+
+
+# ============================================================
+# ESP replay evidence
+# ============================================================
+
+def _esp_replay_evidence(esp_analysis):
+    """
+    Observable ESP sequence-number behaviour.
+
+    A capture can never prove replay protection is enforced at the
+    endpoint; it can only show whether sequence numbers behave normally.
+    """
+
+    if not esp_analysis:
+        return {"status": "not_observed",
+                "reason": "ESP analysis was not provided."}
+
+    if not esp_analysis.get("esp_detected"):
+        return {"status": "not_observed",
+                "reason": "No ESP traffic was detected."}
+
+    sequences_by_spi = {}
+
+    for item in esp_analysis.get("spis", []):
+        spi, sequence = item.get("spi"), item.get("sequence")
+        if spi is None or sequence is None:
+            continue
+        try:
+            sequences_by_spi.setdefault(spi, []).append(int(sequence))
+        except (TypeError, ValueError):
+            continue
+
+    if not sequences_by_spi:
+        return {"status": "not_observed",
+                "reason": "No ESP sequence numbers could be analyzed."}
+
+    anomalies = []
+
+    for spi, sequences in sequences_by_spi.items():
+        for previous, current in zip(sequences, sequences[1:]):
+            if current <= previous:
+                anomalies.append({
+                    "spi": spi,
+                    "previous_sequence": previous,
+                    "current_sequence": current,
+                    "reason": "Sequence number is duplicated or not "
+                              "increasing.",
+                })
+
+    if anomalies:
+        return {
+            "status": "anomalous",
+            "reason": (
+                "The observed ESP sequence numbers contain a duplicate or "
+                "non-increasing transition. This may be packet reordering "
+                "in the capture and does not by itself prove a replay."
+            ),
+            "analyzed_spis": sequences_by_spi,
+            "anomalies": anomalies,
+        }
+
+    return {
+        "status": "partially_observed",
+        "reason": (
+            "ESP sequence numbers increased without a duplicate or "
+            "backward step. This is partial evidence of normal behaviour "
+            "but does not prove replay protection is enforced."
+        ),
+        "analyzed_spis": sequences_by_spi,
+        "anomalies": [],
     }
 
 
 # ============================================================
-# Main Security Assessment
+# Per-component assessment
 # ============================================================
 
-def assess_ike_security(ike_analysis, esp_analysis=None):
-    """
-    Assess the security properties observable from IKE/ESP
-    packet analysis.
+def _assess_component(findings, category, transform):
+    label = CATEGORY_LABELS[category]
 
-    This function is intentionally evidence-based.
+    if transform is None:
+        findings.append(_finding(
+            "UNKNOWN", label, f"{label} could not be determined", None,
+            "The available IKE negotiation data did not provide a "
+            f"decodable {label.lower()} transform.",
+            "Capture the IKE_SA_INIT exchange and inspect the negotiated "
+            "transforms.",
+        ))
+        return
 
-    UNKNOWN / NOT_DETERMINED parameters are not automatically
-    treated as security failures.
-    """
+    if _is_unknown(transform):
+        findings.append(_finding(
+            "UNKNOWN", label, f"{label} could not be identified", transform,
+            "A transform was observed but its ID is not in the knowledge "
+            "base.",
+            "Extend the transform mapping table in rules.py.",
+        ))
+        return
 
-    if not ike_analysis:
+    strength = transform.get("strength")
+    name = transform.get("name")
+    notes = transform.get("security_notes", "")
+
+    if strength == "weak":
+        findings.append(_finding(
+            transform.get("risk", "HIGH"), label,
+            f"Weak {label.lower()} detected: {name}",
+            _evidence(transform), notes,
+            f"Replace {name} with a modern {label.lower()} option "
+            "(see RFC 8221 / RFC 8247).",
+        ))
+    elif strength == "legacy":
+        findings.append(_finding(
+            transform.get("risk", LEGACY_SEVERITY[category]), label,
+            f"Legacy {label.lower()} in use: {name}",
+            _evidence(transform), notes,
+            f"Plan a migration away from {name}.",
+        ))
+    else:
+        findings.append(_finding(
+            "INFO", label, f"Modern {label.lower()} detected: {name}",
+            _evidence(transform), notes,
+            "Continue using this configuration and verify it against "
+            "organisational policy.",
+        ))
+
+
+# ============================================================
+# Main assessment
+# ============================================================
+
+def assess_ike_security(ike_analysis, esp_analysis=None,
+                        esp_inference=None, esp_features=None):
+
+    if not ike_analysis or not ike_analysis.get("ike_detected"):
+        replay = _esp_replay_evidence(esp_analysis)
         return {
             "status": "not_determined",
-            "security_score": 0,
+            "security_score": None,
             "score_label": "Insufficient Evidence",
+            "score_breakdown": {},
+            "risk_score": None,
+            "threat_matrix": [],
             "proposals_analyzed": 0,
+            "basis": None,
             "encryption": None,
             "integrity": None,
             "prf": None,
             "dh_group": None,
             "mapped_transforms": [],
             "undetermined_parameters": [],
-            "findings": [
-                _finding(
-                    "UNKNOWN",
-                    "Analysis",
-                    "IKE analysis is unavailable",
-                    None,
-                    (
-                        "No IKE analysis data was provided to "
-                        "the security assessment."
-                    ),
-                    (
-                        "Provide a valid IKE packet analysis "
-                        "result before performing the assessment."
-                    ),
-                )
-            ],
+            "replay_analysis": replay,
+            "findings": [_finding(
+                "UNKNOWN", "Analysis", "No IKE negotiation found", None,
+                "The capture contains no parsable IKE exchange, so the "
+                "negotiated algorithms cannot be assessed.",
+                "Provide a capture that includes the IKE_SA_INIT "
+                "handshake.",
+            )],
         }
 
-    proposals = ike_analysis.get("proposals", [])
-    unique_proposals = _unique_proposals(proposals)
+    unique_proposals = _unique_proposals(ike_analysis.get("proposals"))
+    negotiated = ike_analysis.get("negotiated_proposal")
 
-    encryption = None
-    integrity = None
-    prf = None
-    dh_group = None
+    if negotiated:
+        basis = "negotiated"
+        selected, mapped_all = _select_transforms([negotiated])
+    else:
+        basis = "offered"
+        selected, mapped_all = _select_transforms(unique_proposals)
 
-    mapped_transforms = []
+    encryption = selected.get("encryption")
+    integrity = selected.get("integrity")
+    prf = selected.get("prf")
+    dh_group = selected.get("dh")
 
-    # ========================================================
-    # Map IKE transforms
-    # ========================================================
+    is_aead = bool(encryption and encryption.get("authenticated_encryption"))
 
-    for proposal in unique_proposals:
-
-        for transform in proposal.get("transforms", []):
-
-            mapped = map_transform(transform)
-
-            if not mapped:
-                continue
-
-            _add_unique_transform(
-                mapped_transforms,
-                mapped,
-            )
-
-            category = mapped.get("category")
-
-            if category == "encryption":
-                encryption = mapped
-
-            elif category == "integrity":
-                integrity = mapped
-
-            elif category == "prf":
-                prf = mapped
-
-            elif category == "dh":
-                dh_group = mapped
+    if is_aead:
+        integrity = None  # AEAD provides integrity itself
 
     findings = []
+    ikev1 = ike_analysis.get("ikev1") or {}
 
-    # ========================================================
-    # Score components
-    # ========================================================
+    # --------------------------------------------------------
+    # Protocol version / IKEv1 specific issues
+    # --------------------------------------------------------
+    if ikev1.get("aggressive_mode_detected"):
+        findings.append(_finding(
+            "CRITICAL", "Protocol", "IKEv1 Aggressive Mode detected",
+            {"exchange_modes": ikev1.get("exchange_modes")},
+            "Aggressive Mode exposes identity information and, when a "
+            "pre-shared key is used, allows offline password cracking. "
+            "The authentication method is not parsed, so PSK use is "
+            "assumed with reduced confidence.",
+            "Disable Aggressive Mode and migrate to IKEv2 with "
+            "certificate authentication or a strong PSK.",
+            confidence=0.7,
+        ))
 
-    score = 0
-    score_max = 0
+    if ikev1.get("detected"):
+        findings.append(_finding(
+            "LOW", "Protocol", "IKEv1 in use",
+            {"ike_versions": ike_analysis.get("ike_versions")},
+            "IKEv1 is deprecated and has riskier modes than IKEv2.",
+            "Migrate the VPN to IKEv2.",
+        ))
 
-    # ========================================================
-    # Encryption
-    # ========================================================
+    if ikev1.get("detected") and not unique_proposals:
+        findings.append(_finding(
+            "INFO", "Protocol", "IKEv1 transform details not parsed", None,
+            "Only IKEv2 transform payloads are decoded, so the IKEv1 "
+            "algorithms are reported as undetermined.",
+            "Add IKEv1 SA payload parsing to extend coverage.",
+        ))
 
-    score_max += 25
+    # --------------------------------------------------------
+    # Algorithms
+    # --------------------------------------------------------
+    _assess_component(findings, "encryption", encryption)
 
-    if encryption is None:
-
-        findings.append(
-            _finding(
-                "UNKNOWN",
-                "Encryption",
-                "Encryption algorithm could not be determined",
-                None,
-                (
-                    "The available IKE negotiation data did not "
-                    "provide a decodable encryption transform."
-                ),
-                (
-                    "Capture the IKE_SA_INIT negotiation and "
-                    "inspect the negotiated encryption transform."
-                ),
-            )
-        )
-
-    elif _is_unknown_transform(encryption):
-
-        findings.append(
-            _finding(
-                "UNKNOWN",
-                "Encryption",
-                "Encryption algorithm could not be identified",
-                encryption,
-                (
-                    "An encryption transform was observed, but "
-                    "its identifier is not recognized by the "
-                    "current mapping rules."
-                ),
-                (
-                    "Extend the IKEv2 encryption transform "
-                    "mapping table."
-                ),
-            )
-        )
-
-    elif encryption.get("strength") == "weak":
-
-        findings.append(
-            _finding(
-                "HIGH",
-                "Encryption",
-                "Weak encryption algorithm detected",
-                {
-                    "algorithm": encryption.get("name"),
-                    "transform_id": encryption.get("transform_id"),
-                    "key_length": encryption.get("key_length"),
-                },
-                (
-                    "The negotiated IKE proposal contains an "
-                    "encryption algorithm classified as weak "
-                    "by the current security rules."
-                ),
-                (
-                    "Use a modern encryption algorithm with "
-                    "an appropriate key length."
-                ),
-            )
-        )
-
+    if is_aead:
+        findings.append(_finding(
+            "INFO", "Integrity",
+            "Integrity provided by authenticated encryption",
+            {"encryption_algorithm": encryption.get("name"),
+             "separate_integrity_transform": False},
+            "AEAD ciphers provide integrity themselves, so no separate "
+            "integrity transform is required.",
+            "Continue using the authenticated-encryption configuration.",
+        ))
     else:
+        _assess_component(findings, "integrity", integrity)
 
-        score += 25
+    _assess_component(findings, "prf", prf)
+    _assess_component(findings, "dh", dh_group)
 
-        is_aead = encryption.get(
-            "authenticated_encryption",
-            False,
-        )
+    if basis == "offered" and unique_proposals:
+        findings.append(_finding(
+            "INFO", "Negotiation",
+            "Selected proposal not observed",
+            {"proposals_offered": len(unique_proposals)},
+            "No IKE_SA_INIT response was captured, so the assessment uses "
+            "the first offered proposal instead of the selected one.",
+            "Capture both sides of the IKE_SA_INIT exchange.",
+            confidence=0.6,
+        ))
 
-        findings.append(
-            _finding(
-                "INFO",
-                "Encryption",
-                (
-                    "Modern authenticated encryption detected"
-                    if is_aead
-                    else
-                    "Recognized encryption algorithm detected"
-                ),
-                {
-                    "algorithm": encryption.get("name"),
-                    "transform_id": encryption.get("transform_id"),
-                    "key_length": encryption.get("key_length"),
-                    "authenticated_encryption": is_aead,
-                },
-                encryption.get(
-                    "security_notes",
-                    "A recognized encryption algorithm was observed.",
-                ),
-                (
-                    "Continue using the authenticated-encryption "
-                    "configuration."
-                    if is_aead
-                    else
-                    "Continue using the recognized encryption "
-                    "algorithm."
-                ),
-            )
-        )
+    # Weak algorithms the initiator is willing to use (downgrade risk)
+    if basis == "negotiated":
+        chosen = {(m.get("category"), m.get("transform_id"))
+                  for m in mapped_all}
+        offered_weak = []
+        for proposal in unique_proposals:
+            for transform in proposal.get("transforms", []):
+                mapped = map_transform(transform)
+                key = (mapped.get("category"), mapped.get("transform_id"))
+                if (mapped.get("strength") == "weak"
+                        and key not in chosen
+                        and mapped.get("name") not in offered_weak):
+                    offered_weak.append(mapped.get("name"))
+        if offered_weak:
+            findings.append(_finding(
+                "MEDIUM", "Negotiation",
+                "Weak algorithms offered in proposals",
+                {"algorithms": offered_weak},
+                "A peer offers weak algorithms that were not selected this "
+                "time; a downgrade could select them.",
+                "Remove weak algorithms from the proposal list.",
+            ))
 
-    # ========================================================
-    # Integrity
-    # ========================================================
-
-    score_max += 15
-
-    if (
-        encryption
-        and encryption.get("authenticated_encryption")
-    ):
-
-        # AES-GCM / other AEAD does not require a separate
-        # integrity transform.
-
-        integrity = None
-
-        score += 15
-
-        findings.append(
-            _finding(
-                "INFO",
-                "Integrity",
-                "Integrity provided by authenticated encryption",
-                {
-                    "encryption_algorithm": encryption.get("name"),
-                    "authenticated_encryption": True,
-                    "separate_integrity_transform": False,
-                },
-                (
-                    "The negotiated encryption algorithm provides "
-                    "authenticated encryption. Therefore, a "
-                    "separate integrity transform is not required "
-                    "for the encrypted payload."
-                ),
-                (
-                    "Continue using the authenticated-encryption "
-                    "configuration."
-                ),
-            )
-        )
-
-    elif integrity is None:
-
-        findings.append(
-            _finding(
-                "UNKNOWN",
-                "Integrity",
-                "Integrity algorithm could not be determined",
-                None,
-                (
-                    "The available IKE negotiation data did not "
-                    "provide a decodable integrity transform."
-                ),
-                (
-                    "Capture the IKE Security Association "
-                    "negotiation and inspect the negotiated "
-                    "integrity mechanism."
-                ),
-            )
-        )
-
-    elif _is_unknown_transform(integrity):
-
-        findings.append(
-            _finding(
-                "UNKNOWN",
-                "Integrity",
-                "Integrity algorithm could not be identified",
-                integrity,
-                (
-                    "An integrity transform was observed, but "
-                    "its identifier is not recognized."
-                ),
-                (
-                    "Extend the IKEv2 integrity transform "
-                    "mapping table."
-                ),
-            )
-        )
-
-    elif integrity.get("strength") == "weak":
-
-        findings.append(
-            _finding(
-                "HIGH",
-                "Integrity",
-                "Weak integrity algorithm detected",
-                integrity,
-                (
-                    "The negotiated integrity algorithm is "
-                    "classified as weak by the current rules."
-                ),
-                (
-                    "Use a stronger integrity mechanism."
-                ),
-            )
-        )
-
-    else:
-
-        score += 15
-
-        findings.append(
-            _finding(
-                "INFO",
-                "Integrity",
-                "Recognized integrity algorithm detected",
-                {
-                    "algorithm": integrity.get("name"),
-                    "transform_id": integrity.get("transform_id"),
-                },
-                integrity.get(
-                    "security_notes",
-                    "A recognized integrity mechanism was observed.",
-                ),
-                (
-                    "Continue using the recognized integrity "
-                    "mechanism."
-                ),
-            )
-        )
-
-    # ========================================================
-    # PRF
-    # ========================================================
-
-    score_max += 15
-
-    if prf is None:
-
-        findings.append(
-            _finding(
-                "UNKNOWN",
-                "PRF",
-                "Pseudo-random function could not be determined",
-                None,
-                (
-                    "The available IKE negotiation data did not "
-                    "provide a decodable PRF."
-                ),
-                (
-                    "Capture the IKE_SA_INIT negotiation and "
-                    "inspect the negotiated PRF."
-                ),
-            )
-        )
-
-    elif _is_unknown_transform(prf):
-
-        findings.append(
-            _finding(
-                "UNKNOWN",
-                "PRF",
-                "Pseudo-random function could not be identified",
-                prf,
-                (
-                    "A PRF transform was observed, but its "
-                    "identifier is not recognized."
-                ),
-                (
-                    "Extend the IKEv2 PRF transform mapping table."
-                ),
-            )
-        )
-
-    elif prf.get("strength") == "weak":
-
-        findings.append(
-            _finding(
-                "HIGH",
-                "PRF",
-                "Weak pseudo-random function detected",
-                {
-                    "algorithm": prf.get("name"),
-                    "transform_id": prf.get("transform_id"),
-                },
-                (
-                    "The negotiated PRF is classified as weak "
-                    "by the current security rules."
-                ),
-                (
-                    "Use a modern cryptographic PRF."
-                ),
-            )
-        )
-
-    else:
-
-        score += 15
-
-        findings.append(
-            _finding(
-                "INFO",
-                "PRF",
-                "Modern pseudo-random function detected",
-                {
-                    "algorithm": prf.get("name"),
-                    "transform_id": prf.get("transform_id"),
-                },
-                prf.get(
-                    "security_notes",
-                    "A recognized PRF was observed.",
-                ),
-                (
-                    "Continue using the recognized PRF."
-                ),
-            )
-        )
-
-    # ========================================================
-    # Diffie-Hellman
-    # ========================================================
-
-    score_max += 15
-
-    if dh_group is None:
-
-        findings.append(
-            _finding(
-                "UNKNOWN",
-                "Key Exchange",
-                "Diffie-Hellman group could not be determined",
-                None,
-                (
-                    "A Diffie-Hellman group could not be "
-                    "identified from the available IKE negotiation."
-                ),
-                (
-                    "Capture the IKE key-exchange negotiation."
-                ),
-            )
-        )
-
-    elif _is_unknown_transform(dh_group):
-
-        findings.append(
-            _finding(
-                "UNKNOWN",
-                "Key Exchange",
-                "Diffie-Hellman group could not be identified",
-                dh_group,
-                (
-                    "A Diffie-Hellman transform was observed, "
-                    "but its identifier is not recognized."
-                ),
-                (
-                    "Extend the Diffie-Hellman group mapping table."
-                ),
-            )
-        )
-
-    elif dh_group.get("strength") == "weak":
-
-        findings.append(
-            _finding(
-                "HIGH",
-                "Key Exchange",
-                "Weak Diffie-Hellman group detected",
-                {
-                    "group": dh_group.get("transform_id"),
-                    "name": dh_group.get("name"),
-                },
-                (
-                    "The negotiated Diffie-Hellman group is "
-                    "classified as weak by the current rules."
-                ),
-                (
-                    "Use a stronger supported Diffie-Hellman group."
-                ),
-            )
-        )
-
-    else:
-
-        score += 15
-
-        findings.append(
-            _finding(
-                "INFO",
-                "Key Exchange",
-                "Modern Diffie-Hellman group detected",
-                {
-                    "group": dh_group.get("transform_id"),
-                    "name": dh_group.get("name"),
-                },
-                dh_group.get(
-                    "security_notes",
-                    "A recognized Diffie-Hellman group was observed.",
-                ),
-                (
-                    "Continue using the recognized group and "
-                    "verify organizational security requirements."
-                ),
-            )
-        )
-
-    # ========================================================
+    # --------------------------------------------------------
     # Child SA / PFS
-    # ========================================================
-
+    # --------------------------------------------------------
     child_sa = ike_analysis.get("child_sa") or {}
+    pfs_status = child_sa.get("pfs_status", "not_observed")
+    pfs_evidence = child_sa.get("pfs_evidence", [])
+    child_groups = child_sa.get("child_sa_dh_groups", [])
 
-    create_child_sa_detected = child_sa.get(
-        "create_child_sa_detected",
-        False,
-    )
-
-    child_sa_dh_groups = child_sa.get(
-        "child_sa_dh_groups",
-        [],
-    )
-
-    pfs_status = child_sa.get(
-        "pfs_status",
-        "not_observed",
-    )
-
-    pfs_evidence = child_sa.get(
-        "pfs_evidence",
-        [],
-    )
-
-    if pfs_status == "enabled":
-
-        findings.append(
-            _finding(
-                "INFO",
-                "Perfect Forward Secrecy",
-                "Perfect Forward Secrecy detected",
-                {
-                    "status": "enabled",
-                    "child_sa_dh_groups": child_sa_dh_groups,
-                    "evidence": pfs_evidence,
-                },
-                (
-                    "A Diffie-Hellman group was observed in the "
-                    "Child SA negotiation, providing evidence "
-                    "that PFS is being used."
-                ),
-                (
-                    "Continue using PFS and verify that the "
-                    "selected group satisfies security policy."
-                ),
-            )
-        )
-
-    elif pfs_status in (
-        "disabled",
-        "not_enabled",
-    ):
-
-        findings.append(
-            _finding(
-                "MEDIUM",
-                "Perfect Forward Secrecy",
-                "Perfect Forward Secrecy not observed",
-                {
-                    "status": pfs_status,
-                    "create_child_sa_detected": create_child_sa_detected,
-                    "child_sa_dh_groups": child_sa_dh_groups,
-                },
-                (
-                    "The analyzed Child SA negotiation did not "
-                    "contain evidence of a separate Diffie-Hellman "
-                    "exchange for PFS."
-                ),
-                (
-                    "Review the VPN configuration and enable "
-                    "PFS if required by the security policy."
-                ),
-            )
-        )
-
+    if pfs_status in ("detected", "enabled"):
+        findings.append(_finding(
+            "INFO", "Perfect Forward Secrecy",
+            "Perfect Forward Secrecy detected",
+            {"child_sa_dh_groups": child_groups, "evidence": pfs_evidence},
+            "A Diffie-Hellman exchange was observed in the Child SA "
+            "negotiation, which is direct evidence of PFS.",
+            "Continue using PFS and verify the group meets policy.",
+        ))
     else:
+        findings.append(_finding(
+            "INFO", "Perfect Forward Secrecy", "PFS could not be determined",
+            {"status": "not_determined", "pfs_status": pfs_status},
+            "Child SA negotiation is encrypted in IKEv2, so PFS cannot be "
+            "confirmed or ruled out from cleartext alone.",
+            "Review the VPN configuration or add ML-based rekey-size "
+            "inference.",
+        ))
 
-        findings.append(
-            _finding(
-                "INFO",
-                "Perfect Forward Secrecy",
-                "PFS could not be determined",
-                {
-                    "status": "not_determined",
-                    "create_child_sa_detected": create_child_sa_detected,
-                    "child_sa_dh_groups": child_sa_dh_groups,
-                    "evidence": pfs_evidence,
-                },
-                (
-                    "The capture does not contain enough "
-                    "Child SA negotiation evidence to determine "
-                    "whether PFS is enabled."
-                ),
-                (
-                    "Capture CHILD_SA / CREATE_CHILD_SA "
-                    "negotiation containing the negotiated "
-                    "Diffie-Hellman group."
-                ),
-            )
-        )
+    # --------------------------------------------------------
+    # SA lifetime, replay, mode
+    # --------------------------------------------------------
+    lifetime = (esp_features or {}).get("sa_lifetime_estimate")
 
-    # ========================================================
-    # SA Lifetime
-    # ========================================================
-
-    findings.append(
-        _finding(
-            "INFO",
-            "SA Lifetime",
-            "SA lifetime could not be determined",
-            {
-                "status": "not_determined",
-            },
-            (
-                "The available packet capture does not expose "
-                "enough information to determine the configured "
-                "Security Association lifetime."
-            ),
-            (
-                "Inspect VPN configuration or additional IKE "
-                "rekey exchanges."
-            ),
-        )
-    )
-
-    # ========================================================
-    # Replay Protection
-    # ========================================================
-
-    replay_analysis = _esp_replay_evidence(
-        esp_analysis
-    )
-
-    if replay_analysis["status"] == "partially_observed":
-
-        findings.append(
-            _finding(
-                "INFO",
-                "Replay Protection",
-                "ESP sequence-number behavior observed",
-                replay_analysis,
-                (
-                    "ESP sequence numbers increased for the "
-                    "observed Security Associations. This "
-                    "provides partial evidence of normal "
-                    "sequence-number handling, but does not "
-                    "prove the complete replay-protection "
-                    "configuration."
-                ),
-                (
-                    "Verify replay-window configuration at "
-                    "the VPN endpoint when configuration "
-                    "information is available."
-                ),
-            )
-        )
-
-    elif replay_analysis["status"] == "anomalous":
-
-        findings.append(
-            _finding(
-                "HIGH",
-                "Replay Protection",
-                "Anomalous ESP sequence-number behavior detected",
-                replay_analysis,
-                (
-                    "The captured ESP traffic contains a "
-                    "duplicate or non-increasing sequence "
-                    "number."
-                ),
-                (
-                    "Investigate possible replay, packet "
-                    "reordering, capture artifacts, or "
-                    "replay-window behavior."
-                ),
-            )
-        )
-
+    if lifetime:
+        findings.append(_finding(
+            "INFO", "SA Lifetime",
+            f"Observed ESP rekey interval: about "
+            f"{round(lifetime['estimated_seconds'])} s",
+            lifetime,
+            "A new SPI appeared between the same endpoints at this "
+            "interval. This is the effective lifetime seen during the "
+            "capture, not necessarily the configured value.",
+            "Compare with the organisational lifetime policy.",
+            confidence=lifetime["confidence"], source="inferred",
+        ))
+        lifetime_status = "partially_observed"
     else:
+        findings.append(_finding(
+            "INFO", "SA Lifetime", "SA lifetime could not be determined",
+            {"status": "not_determined"},
+            "No ESP rekey was observed, so the lifetime cannot be "
+            "estimated from this capture.",
+            "Capture long enough to include a rekey, or inspect the VPN "
+            "configuration.",
+        ))
+        lifetime_status = "not_determined"
 
-        findings.append(
-            _finding(
-                "INFO",
-                "Replay Protection",
-                "Replay protection could not be determined",
-                replay_analysis,
-                (
-                    "The capture does not provide sufficient "
-                    "evidence to verify the complete replay-"
-                    "protection configuration."
-                ),
-                (
-                    "Analyze ESP sequence numbers together "
-                    "with VPN endpoint configuration."
-                ),
-            )
-        )
+    replay = _esp_replay_evidence(esp_analysis)
 
-    # ========================================================
-    # IPsec Mode
-    # ========================================================
+    if replay["status"] == "anomalous":
+        findings.append(_finding(
+            "MEDIUM", "Replay Protection",
+            "Anomalous ESP sequence-number behavior detected",
+            replay,
+            replay["reason"],
+            "Investigate replay, packet reordering, capture artifacts or "
+            "replay-window behaviour.",
+            confidence=0.6,
+        ))
+    elif replay["status"] == "partially_observed":
+        findings.append(_finding(
+            "INFO", "Replay Protection",
+            "ESP sequence-number behavior observed",
+            replay, replay["reason"],
+            "Verify the replay window at the VPN endpoint.",
+        ))
+    else:
+        findings.append(_finding(
+            "INFO", "Replay Protection",
+            "Replay protection could not be determined",
+            replay, replay["reason"],
+            "Analyze ESP sequence numbers with endpoint configuration.",
+        ))
 
-    findings.append(
-        _finding(
-            "INFO",
-            "IPsec Mode",
-            "Tunnel/Transport mode could not be determined",
-            {
-                "status": "not_determined",
-            },
-            (
-                "The available encrypted ESP traffic does not "
-                "provide sufficient information to conclusively "
-                "determine the negotiated IPsec mode."
-            ),
-            (
-                "Inspect ESP packet structure and available "
-                "IPsec configuration information."
-            ),
-        )
-    )
+    # --------------------------------------------------------
+    # ESP cipher (inferred from packet-length remainders)
+    # --------------------------------------------------------
+    esp_cipher_status = "not_observed"
+    overall = ((esp_inference or {}).get("summary") or {}).get("overall")
 
-    # ========================================================
-    # Determine Assessment Status
-    # ========================================================
+    if overall and overall.get("cipher_mode") in ("aead", "cbc_hmac"):
+        esp_cipher_status = "inferred"
+        integrity_info = overall.get("integrity")
+        extra = ""
+        if integrity_info and integrity_info.get("candidates"):
+            extra = " Integrity candidates: " + ", ".join(
+                c["algorithm"] for c in integrity_info["candidates"]) + "."
+        findings.append(_finding(
+            "INFO", "ESP Cipher",
+            f"ESP cipher family inferred: {overall['label']}",
+            overall,
+            "Inferred from ESP packet-length remainders without "
+            "decrypting anything." + extra,
+            "Confirm against the gateway configuration if available.",
+            confidence=overall["confidence"], source="inferred",
+        ))
+    elif esp_inference and esp_inference.get("flows"):
+        esp_cipher_status = "ambiguous"
+        summary = esp_inference["summary"]
+        findings.append(_finding(
+            "INFO", "ESP Cipher",
+            "ESP cipher family could not be inferred reliably",
+            {"flows_ambiguous": summary["flows_ambiguous"],
+             "flows_insufficient": summary["flows_insufficient"],
+             "reasons": [f["reasoning"] for f in esp_inference["flows"]]},
+            summary.get("reason_if_none") or "Evidence is inconclusive.",
+            "Capture traffic with varied packet sizes (not only ping).",
+            confidence=summary.get("typical_confidence_if_none") or 0.0,
+            source="inferred",
+        ))
 
+    findings.append(_finding(
+        "INFO", "IPsec Mode", "Tunnel/Transport mode could not be determined",
+        {"status": "not_determined"},
+        "Encrypted ESP payload does not conclusively reveal the mode.",
+        "Use ESP size-pattern inference or endpoint configuration.",
+    ))
+
+    # --------------------------------------------------------
+    # Status
+    # --------------------------------------------------------
     undetermined_parameters = [
-        {
-            "parameter": "PFS",
-            "status": (
-                "determined"
-                if pfs_status in ("enabled", "disabled", "not_enabled")
-                else "not_determined"
-            ),
-        },
-        {
-            "parameter": "SA lifetime",
-            "status": "not_determined",
-        },
-        {
-            "parameter": "Replay protection",
-            "status": replay_analysis.get("status"),
-        },
-        {
-            "parameter": "Tunnel/Transport mode",
-            "status": "not_determined",
-        },
+        {"parameter": "PFS",
+         "status": "determined" if pfs_status in ("detected", "enabled")
+         else "not_determined"},
+        {"parameter": "SA lifetime", "status": lifetime_status},
+        {"parameter": "ESP cipher family", "status": esp_cipher_status},
+        {"parameter": "Replay protection", "status": replay["status"]},
+        {"parameter": "Tunnel/Transport mode", "status": "not_determined"},
     ]
 
     status = "determined"
-
     for parameter in undetermined_parameters:
-
-        if parameter["status"] in (
-            "not_determined",
-            "not_observed",
-            "partially_observed",
-        ):
+        if parameter["status"] in ("not_determined", "not_observed",
+                                   "partially_observed", "ambiguous"):
             status = "partially_determined"
             break
 
-    # ========================================================
-    # Security Score
-    # ========================================================
+    # --------------------------------------------------------
+    # Score: 100 - sum(weight x confidence)
+    # --------------------------------------------------------
+    penalties = []
+    total_penalty = 0.0
 
-    if score_max > 0:
-        security_score = round(
-            (score / score_max) * 100,
-            1,
-        )
-    else:
-        security_score = 0
+    for finding in findings:
+        weight = SEVERITY_WEIGHTS.get(finding["severity"])
+        if not weight:
+            continue
+        penalty = round(weight * finding["confidence"], 2)
+        total_penalty += penalty
+        penalties.append({
+            "title": finding["title"],
+            "severity": finding["severity"],
+            "weight": weight,
+            "confidence": finding["confidence"],
+            "penalty": penalty,
+        })
+
+    security_score = round(max(0.0, 100.0 - total_penalty), 1)
 
     if security_score >= 90:
         score_label = "Strong"
     elif security_score >= 75:
-        score_label = "Good"
+        score_label = "Acceptable"
     elif security_score >= 50:
-        score_label = "Needs Review"
-    else:
         score_label = "Weak"
+    else:
+        score_label = "Critical"
 
-    # ========================================================
-    # Return
-    # ========================================================
+    # --------------------------------------------------------
+    # Threat matrix (likelihood x impact, 1-5 each)
+    # --------------------------------------------------------
+    threat_matrix = []
+
+    def _threat(name, trigger, likelihood, impact):
+        threat_matrix.append({
+            "threat": name,
+            "triggered_by": trigger,
+            "likelihood": likelihood,
+            "impact": impact,
+            "risk": likelihood * impact,
+        })
+
+    if ikev1.get("aggressive_mode_detected"):
+        _threat("Offline PSK cracking", "IKEv1 Aggressive Mode", 4, 5)
+    if dh_group and dh_group.get("strength") == "weak":
+        _threat("Cryptographic downgrade / weak DH",
+                f"{dh_group.get('name')}", 3, 5)
+    if encryption and encryption.get("strength") == "weak":
+        _threat("Weak encryption (e.g. Sweet32)",
+                f"{encryption.get('name')}", 3, 5)
+    if replay["status"] == "anomalous":
+        _threat("Replay", "Non-increasing ESP sequence numbers", 2, 3)
+
+    risk_score = max((t["risk"] for t in threat_matrix), default=0)
+
+    findings.sort(key=lambda f: SEVERITY_ORDER.index(f["severity"]))
 
     return {
         "status": status,
-
         "security_score": security_score,
-
         "score_label": score_label,
-
         "score_breakdown": {
-            "encryption": {
-                "score": 25 if encryption and not _is_unknown_transform(encryption)
-                and encryption.get("strength") != "weak" else 0,
-                "maximum": 25,
-            },
-
-            "integrity": {
-                "score": 15 if (
-                    encryption
-                    and encryption.get("authenticated_encryption")
-                ) or (
-                    integrity
-                    and not _is_unknown_transform(integrity)
-                    and integrity.get("strength") != "weak"
-                ) else 0,
-                "maximum": 15,
-            },
-
-            "prf": {
-                "score": 15 if (
-                    prf
-                    and not _is_unknown_transform(prf)
-                    and prf.get("strength") != "weak"
-                ) else 0,
-                "maximum": 15,
-            },
-
-            "key_exchange": {
-                "score": 15 if (
-                    dh_group
-                    and not _is_unknown_transform(dh_group)
-                    and dh_group.get("strength") != "weak"
-                ) else 0,
-                "maximum": 15,
-            },
-
-            "observable_configuration": {
-                "score": 30,
-                "maximum": 30,
-                "note": (
-                    "Reserved for additional observable "
-                    "parameters such as PFS, SA lifetime, "
-                    "replay protection and IPsec mode. "
-                    "These are not awarded in the base score "
-                    "until sufficient packet evidence exists."
-                ),
-            },
+            "base_score": 100,
+            "total_penalty": round(total_penalty, 2),
+            "penalties": penalties,
+            "severity_weights": SEVERITY_WEIGHTS,
         },
-
+        "risk_score": risk_score,
+        "threat_matrix": threat_matrix,
         "proposals_analyzed": len(unique_proposals),
-
+        "basis": basis,
         "encryption": encryption,
-
         "integrity": integrity,
-
         "prf": prf,
-
         "dh_group": dh_group,
-
-        "mapped_transforms": mapped_transforms,
-
+        "mapped_transforms": mapped_all,
         "undetermined_parameters": undetermined_parameters,
-
-        "replay_analysis": replay_analysis,
-
+        "replay_analysis": replay,
         "findings": findings,
     }

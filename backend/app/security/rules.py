@@ -1,338 +1,155 @@
 """
-IKEv2 Security Rules and Transform Mappings
+IKEv2 security rules and transform mappings (IANA IKEv2 parameters).
 
-This module converts raw IKEv2 transform information extracted
-by the packet parser into normalized, human-readable security
-information.
+IKEv2 transform types:
+    1 = Encryption (ENCR)     2 = PRF     3 = Integrity (INTEG)
+    4 = Diffie-Hellman group  5 = Extended Sequence Numbers (ESN)
 
-IKEv2 Transform Types:
+Strength vocabulary (used by the scorer):
+    "modern"  - acceptable today
+    "legacy"  - still works but is outdated / not recommended
+    "weak"    - considered broken or too small (e.g. 3DES, DH group 1/2/5)
+    "informational" - not a security strength (ESN)
+    "undetermined"  - transform ID not in the knowledge base
 
-    1 = Encryption Algorithm (ENCR)
-    2 = Pseudo-Random Function (PRF)
-    3 = Integrity Algorithm (INTEG)
-    4 = Diffie-Hellman Group (D-H)
-    5 = Extended Sequence Numbers (ESN)
+An optional "risk" overrides the default severity for the strength
+(weak -> HIGH, legacy -> LOW).
 
-The analyzer distinguishes between:
-    - recognized
-    - legacy
-    - unknown
-    - modern
-
-IMPORTANT:
-A recognized algorithm does not automatically mean the complete
-VPN configuration is secure. Security also depends on protocol
-version, proposal negotiation, PFS, SA lifetime, replay
-protection, authentication, tunnel mode, and other configuration.
+References: RFC 7296, RFC 8221, RFC 8247, NIST SP 800-77r1.
 """
 
 
-# ============================================================
-# Encryption Algorithms
-# ============================================================
+def _e(name, strength, notes, aead=False, risk=None):
+    entry = {
+        "name": name,
+        "status": "recognized",
+        "strength": strength,
+        "security_notes": notes,
+    }
+    if aead:
+        entry["authenticated_encryption"] = True
+    if risk:
+        entry["risk"] = risk
+    return entry
 
+
+# ------------------------------------------------------------
+# Type 1: Encryption
+# ------------------------------------------------------------
 ENCRYPTION_ALGORITHMS = {
-
-    # AES-CBC
-    12: {
-        "name": "AES-CBC",
-        "status": "recognized",
-        "strength": "modern",
-        "security_notes": (
-            "AES-CBC is a recognized encryption algorithm. "
-            "It requires appropriate integrity protection."
-        ),
-    },
-
-    # AES-CTR
-    13: {
-        "name": "AES-CTR",
-        "status": "recognized",
-        "strength": "modern",
-        "security_notes": (
-            "AES-CTR is a recognized encryption algorithm. "
-            "It requires appropriate integrity protection."
-        ),
-    },
-
-    # AES-CCM
-    14: {
-        "name": "AES-CCM",
-        "status": "recognized",
-        "strength": "modern",
-        "security_notes": (
-            "AES-CCM is an authenticated-encryption algorithm "
-            "providing confidentiality and integrity."
-        ),
-    },
-
-    # AES-GCM
-    20: {
-        "name": "AES-GCM",
-        "status": "recognized",
-        "strength": "modern",
-        "security_notes": (
-            "AES-GCM provides authenticated encryption, combining "
-            "confidentiality and integrity protection."
-        ),
-    },
+    1: _e("DES-IV64", "weak", "DES has a 56-bit key and is broken."),
+    2: _e("DES", "weak", "DES has a 56-bit key and is broken."),
+    3: _e("3DES", "weak",
+          "3DES uses 64-bit blocks and is vulnerable to Sweet32."),
+    4: _e("RC5", "weak", "RC5 is obsolete for IPsec."),
+    5: _e("IDEA", "weak", "IDEA is obsolete for IPsec."),
+    6: _e("CAST", "weak", "CAST is obsolete for IPsec."),
+    7: _e("Blowfish", "weak",
+          "Blowfish uses 64-bit blocks (Sweet32) and is obsolete."),
+    11: _e("NULL", "weak", "NULL encryption provides no confidentiality."),
+    12: _e("AES-CBC", "modern",
+           "AES-CBC is acceptable but needs a separate integrity algorithm."),
+    13: _e("AES-CTR", "modern",
+           "AES-CTR is acceptable but needs a separate integrity algorithm."),
+    14: _e("AES-CCM-8", "legacy",
+           "AES-CCM with an 8-byte tag; a short ICV is not recommended.",
+           aead=True),
+    15: _e("AES-CCM-12", "modern",
+           "AES-CCM is an authenticated-encryption algorithm.", aead=True),
+    16: _e("AES-CCM-16", "modern",
+           "AES-CCM is an authenticated-encryption algorithm.", aead=True),
+    18: _e("AES-GCM-8", "legacy",
+           "AES-GCM with an 8-byte tag; a short ICV is not recommended.",
+           aead=True),
+    19: _e("AES-GCM-12", "modern",
+           "AES-GCM provides authenticated encryption.", aead=True),
+    20: _e("AES-GCM-16", "modern",
+           "AES-GCM provides authenticated encryption, combining "
+           "confidentiality and integrity protection.", aead=True),
+    23: _e("Camellia-CBC", "modern",
+           "Camellia-CBC is acceptable but needs a separate integrity "
+           "algorithm."),
+    28: _e("ChaCha20-Poly1305", "modern",
+           "ChaCha20-Poly1305 provides authenticated encryption.", aead=True),
 }
 
-
-# ============================================================
-# PRF Algorithms
-#
-# IMPORTANT:
-# IKEv2 Transform Type 2 = PRF
-# ============================================================
-
+# ------------------------------------------------------------
+# Type 2: PRF
+# ------------------------------------------------------------
 PRF_ALGORITHMS = {
-
-    # PRF-HMAC-MD5
-    1: {
-        "name": "PRF-HMAC-MD5",
-        "status": "recognized",
-        "strength": "legacy",
-        "security_notes": (
-            "HMAC-MD5 is a legacy pseudo-random function."
-        ),
-    },
-
-    # PRF-HMAC-SHA1
-    2: {
-        "name": "PRF-HMAC-SHA1",
-        "status": "recognized",
-        "strength": "legacy",
-        "security_notes": (
-            "HMAC-SHA1 is a legacy pseudo-random function."
-        ),
-    },
-
-    # PRF-HMAC-SHA2-256
-    5: {
-        "name": "PRF-HMAC-SHA2-256",
-        "status": "recognized",
-        "strength": "modern",
-        "security_notes": (
-            "HMAC-SHA2-256 is a modern pseudo-random function."
-        ),
-    },
-
-    # PRF-HMAC-SHA2-384
-    6: {
-        "name": "PRF-HMAC-SHA2-384",
-        "status": "recognized",
-        "strength": "modern",
-        "security_notes": (
-            "HMAC-SHA2-384 is a modern pseudo-random function."
-        ),
-    },
-
-    # PRF-HMAC-SHA2-512
-    7: {
-        "name": "PRF-HMAC-SHA2-512",
-        "status": "recognized",
-        "strength": "modern",
-        "security_notes": (
-            "HMAC-SHA2-512 is a modern pseudo-random function."
-        ),
-    },
+    1: _e("PRF-HMAC-MD5", "legacy", "HMAC-MD5 is a legacy PRF.",
+          risk="MEDIUM"),
+    2: _e("PRF-HMAC-SHA1", "legacy", "HMAC-SHA1 is a legacy PRF."),
+    3: _e("PRF-HMAC-TIGER", "weak", "Tiger is obsolete."),
+    4: _e("PRF-AES128-XCBC", "modern", "AES-XCBC is an acceptable PRF."),
+    5: _e("PRF-HMAC-SHA2-256", "modern", "HMAC-SHA2-256 is a modern PRF."),
+    6: _e("PRF-HMAC-SHA2-384", "modern", "HMAC-SHA2-384 is a modern PRF."),
+    7: _e("PRF-HMAC-SHA2-512", "modern", "HMAC-SHA2-512 is a modern PRF."),
+    8: _e("PRF-AES128-CMAC", "modern", "AES-CMAC is an acceptable PRF."),
 }
 
-
-# ============================================================
-# Integrity Algorithms
-#
-# IMPORTANT:
-# IKEv2 Transform Type 3 = Integrity
-# ============================================================
-
+# ------------------------------------------------------------
+# Type 3: Integrity  (NOTE: SHA-2 variants are IDs 12/13/14)
+# ------------------------------------------------------------
 INTEGRITY_ALGORITHMS = {
-
-    # HMAC-MD5-96
-    1: {
-        "name": "HMAC-MD5-96",
-        "status": "recognized",
-        "strength": "legacy",
-        "security_notes": (
-            "MD5 is a legacy cryptographic hash and should be "
-            "treated as a legacy configuration."
-        ),
-    },
-
-    # HMAC-SHA1-96
-    2: {
-        "name": "HMAC-SHA1-96",
-        "status": "recognized",
-        "strength": "legacy",
-        "security_notes": (
-            "SHA-1 is a legacy cryptographic hash. "
-            "Consider a modern SHA-2 based integrity algorithm "
-            "where supported."
-        ),
-    },
-
-    # HMAC-SHA2-256-128
-    5: {
-        "name": "HMAC-SHA2-256-128",
-        "status": "recognized",
-        "strength": "modern",
-        "security_notes": (
-            "HMAC-SHA2-256 provides integrity protection."
-        ),
-    },
-
-    # HMAC-SHA2-384-192
-    6: {
-        "name": "HMAC-SHA2-384-192",
-        "status": "recognized",
-        "strength": "modern",
-        "security_notes": (
-            "HMAC-SHA2-384 provides integrity protection."
-        ),
-    },
-
-    # HMAC-SHA2-512-256
-    7: {
-        "name": "HMAC-SHA2-512-256",
-        "status": "recognized",
-        "strength": "modern",
-        "security_notes": (
-            "HMAC-SHA2-512 provides integrity protection."
-        ),
-    },
+    1: _e("HMAC-MD5-96", "legacy",
+          "MD5 is a legacy hash and should not be used.", risk="MEDIUM"),
+    2: _e("HMAC-SHA1-96", "legacy",
+          "SHA-1 is a legacy hash. Prefer a SHA-2 based algorithm."),
+    3: _e("DES-MAC", "weak", "DES-MAC is broken."),
+    4: _e("KPDK-MD5", "weak", "KPDK-MD5 is obsolete."),
+    5: _e("AES-XCBC-96", "modern", "AES-XCBC provides integrity protection."),
+    6: _e("HMAC-MD5-128", "legacy",
+          "MD5 is a legacy hash and should not be used.", risk="MEDIUM"),
+    7: _e("HMAC-SHA1-160", "legacy",
+          "SHA-1 is a legacy hash. Prefer a SHA-2 based algorithm."),
+    8: _e("AES-CMAC-96", "modern", "AES-CMAC provides integrity protection."),
+    9: _e("AES-128-GMAC", "modern", "GMAC provides integrity protection."),
+    10: _e("AES-192-GMAC", "modern", "GMAC provides integrity protection."),
+    11: _e("AES-256-GMAC", "modern", "GMAC provides integrity protection."),
+    12: _e("HMAC-SHA2-256-128", "modern",
+           "HMAC-SHA2-256 provides integrity protection."),
+    13: _e("HMAC-SHA2-384-192", "modern",
+           "HMAC-SHA2-384 provides integrity protection."),
+    14: _e("HMAC-SHA2-512-256", "modern",
+           "HMAC-SHA2-512 provides integrity protection."),
 }
 
-
-# ============================================================
-# Diffie-Hellman Groups
-# ============================================================
-
+# ------------------------------------------------------------
+# Type 4: Diffie-Hellman groups
+# ------------------------------------------------------------
 DH_GROUPS = {
-
-    # Legacy MODP groups
-    1: {
-        "name": "MODP-768",
-        "status": "recognized",
-        "strength": "legacy",
-        "security_notes": (
-            "MODP-768 is a legacy Diffie-Hellman group."
-        ),
-    },
-
-    2: {
-        "name": "MODP-1024",
-        "status": "recognized",
-        "strength": "legacy",
-        "security_notes": (
-            "MODP-1024 is a legacy Diffie-Hellman group."
-        ),
-    },
-
-    5: {
-        "name": "MODP-1536",
-        "status": "recognized",
-        "strength": "legacy",
-        "security_notes": (
-            "MODP-1536 is an older Diffie-Hellman group."
-        ),
-    },
-
-    # Modern MODP groups
-    14: {
-        "name": "MODP-2048",
-        "status": "recognized",
-        "strength": "modern",
-        "security_notes": (
-            "MODP-2048 is a recognized Diffie-Hellman group."
-        ),
-    },
-
-    15: {
-        "name": "MODP-3072",
-        "status": "recognized",
-        "strength": "modern",
-        "security_notes": (
-            "MODP-3072 is a recognized Diffie-Hellman group."
-        ),
-    },
-
-    16: {
-        "name": "MODP-4096",
-        "status": "recognized",
-        "strength": "modern",
-        "security_notes": (
-            "MODP-4096 is a recognized Diffie-Hellman group."
-        ),
-    },
-
-    17: {
-        "name": "MODP-6144",
-        "status": "recognized",
-        "strength": "modern",
-        "security_notes": (
-            "MODP-6144 is a recognized Diffie-Hellman group."
-        ),
-    },
-
-    18: {
-        "name": "MODP-8192",
-        "status": "recognized",
-        "strength": "modern",
-        "security_notes": (
-            "MODP-8192 is a recognized Diffie-Hellman group."
-        ),
-    },
-
-    # Elliptic Curve groups
-    19: {
-        "name": "ECP-256",
-        "status": "recognized",
-        "strength": "modern",
-        "security_notes": (
-            "ECP-256 is a recognized elliptic-curve "
-            "Diffie-Hellman group."
-        ),
-    },
-
-    20: {
-        "name": "ECP-384",
-        "status": "recognized",
-        "strength": "modern",
-        "security_notes": (
-            "ECP-384 is a recognized elliptic-curve "
-            "Diffie-Hellman group."
-        ),
-    },
-
-    21: {
-        "name": "ECP-521",
-        "status": "recognized",
-        "strength": "modern",
-        "security_notes": (
-            "ECP-521 is a recognized elliptic-curve "
-            "Diffie-Hellman group."
-        ),
-    },
+    1: _e("MODP-768", "weak", "768-bit MODP is breakable (Logjam class)."),
+    2: _e("MODP-1024", "weak", "1024-bit MODP is weak (Logjam class)."),
+    5: _e("MODP-1536", "weak", "1536-bit MODP is below modern guidance."),
+    14: _e("MODP-2048", "modern", "MODP-2048 is the modern minimum."),
+    15: _e("MODP-3072", "modern", "MODP-3072 is a strong MODP group."),
+    16: _e("MODP-4096", "modern", "MODP-4096 is a strong MODP group."),
+    17: _e("MODP-6144", "modern", "MODP-6144 is a strong MODP group."),
+    18: _e("MODP-8192", "modern", "MODP-8192 is a strong MODP group."),
+    19: _e("ECP-256", "modern", "NIST P-256 elliptic-curve group."),
+    20: _e("ECP-384", "modern", "NIST P-384 elliptic-curve group."),
+    21: _e("ECP-521", "modern", "NIST P-521 elliptic-curve group."),
+    22: _e("MODP-1024-160", "weak",
+           "1024-bit MODP with a 160-bit subgroup is weak."),
+    23: _e("MODP-2048-224", "legacy",
+           "2048-bit MODP with a 224-bit subgroup is not recommended."),
+    24: _e("MODP-2048-256", "legacy",
+           "2048-bit MODP with a 256-bit subgroup is not recommended."),
+    25: _e("ECP-192", "legacy", "192-bit curve is below modern guidance."),
+    26: _e("ECP-224", "legacy", "224-bit curve is below modern guidance."),
+    27: _e("Brainpool-224", "legacy", "224-bit curve is below guidance."),
+    28: _e("Brainpool-256", "modern", "Brainpool P-256 elliptic curve."),
+    29: _e("Brainpool-384", "modern", "Brainpool P-384 elliptic curve."),
+    30: _e("Brainpool-512", "modern", "Brainpool P-512 elliptic curve."),
+    31: _e("Curve25519", "modern", "Curve25519 elliptic-curve group."),
+    32: _e("Curve448", "modern", "Curve448 elliptic-curve group."),
 }
 
 
-# ============================================================
-# Generic Unknown Transform
-# ============================================================
-
-def unknown_transform(
-    transform_type,
-    transform_id,
-    key_length,
-    category,
-    category_name,
-):
-    """
-    Create a consistent representation for an unrecognized
-    transform.
-    """
-
+def unknown_transform(transform_type, transform_id, key_length,
+                      category, category_name):
+    """Consistent representation for an unrecognised transform."""
     return {
         "transform_type": transform_type,
         "transform_id": transform_id,
@@ -342,168 +159,60 @@ def unknown_transform(
         "status": "unknown",
         "strength": "undetermined",
         "security_notes": (
-            f"The analyzer detected transform ID {transform_id}, "
-            f"but the current security knowledge base does not "
-            f"contain a mapping for this {category_name.lower()} "
-            "transform."
+            f"The analyzer detected transform ID {transform_id}, but the "
+            f"knowledge base has no mapping for this "
+            f"{category_name.lower()} transform."
         ),
     }
 
 
-# ============================================================
-# Encryption Mapping
-# ============================================================
-
-def map_encryption(transform):
-
+def _map(transform, table, category, category_name):
     transform_type = transform.get("transform_type")
     transform_id = transform.get("transform_id")
     key_length = transform.get("key_length")
 
-    algorithm = ENCRYPTION_ALGORITHMS.get(transform_id)
-
-    if algorithm is None:
-        return unknown_transform(
-            transform_type,
-            transform_id,
-            key_length,
-            "encryption",
-            "Encryption",
-        )
+    entry = table.get(transform_id)
+    if entry is None:
+        return unknown_transform(transform_type, transform_id, key_length,
+                                 category, category_name)
 
     result = {
         "transform_type": transform_type,
         "transform_id": transform_id,
         "key_length": key_length,
-        "category": "encryption",
-        "name": algorithm["name"],
-        "status": algorithm["status"],
-        "strength": algorithm["strength"],
-        "security_notes": algorithm["security_notes"],
+        "category": category,
+        **entry,
     }
 
-    if transform_id == 20:
-        result["authenticated_encryption"] = True
+    # AES key sizes below 128 bits are never acceptable
+    if category == "encryption" and key_length and key_length < 128 \
+            and transform_id in (12, 13, 14, 15, 16, 18, 19, 20):
+        result["strength"] = "weak"
+        result["security_notes"] = (
+            f"Key length {key_length} is below 128 bits."
+        )
 
     return result
 
 
-# ============================================================
-# PRF Mapping
-# ============================================================
+def map_encryption(transform):
+    return _map(transform, ENCRYPTION_ALGORITHMS, "encryption", "Encryption")
+
 
 def map_prf(transform):
+    return _map(transform, PRF_ALGORITHMS, "prf", "PRF")
 
-    transform_type = transform.get("transform_type")
-    transform_id = transform.get("transform_id")
-    key_length = transform.get("key_length")
-
-    algorithm = PRF_ALGORITHMS.get(transform_id)
-
-    if algorithm is None:
-        return unknown_transform(
-            transform_type,
-            transform_id,
-            key_length,
-            "prf",
-            "PRF",
-        )
-
-    return {
-        "transform_type": transform_type,
-        "transform_id": transform_id,
-        "key_length": key_length,
-        "category": "prf",
-        "name": algorithm["name"],
-        "status": algorithm["status"],
-        "strength": algorithm["strength"],
-        "security_notes": algorithm["security_notes"],
-    }
-
-
-# ============================================================
-# Integrity Mapping
-# ============================================================
 
 def map_integrity(transform):
+    return _map(transform, INTEGRITY_ALGORITHMS, "integrity", "Integrity")
 
-    transform_type = transform.get("transform_type")
-    transform_id = transform.get("transform_id")
-    key_length = transform.get("key_length")
-
-    algorithm = INTEGRITY_ALGORITHMS.get(transform_id)
-
-    if algorithm is None:
-        return unknown_transform(
-            transform_type,
-            transform_id,
-            key_length,
-            "integrity",
-            "Integrity",
-        )
-
-    return {
-        "transform_type": transform_type,
-        "transform_id": transform_id,
-        "key_length": key_length,
-        "category": "integrity",
-        "name": algorithm["name"],
-        "status": algorithm["status"],
-        "strength": algorithm["strength"],
-        "security_notes": algorithm["security_notes"],
-    }
-
-
-# ============================================================
-# DH Group Mapping
-# ============================================================
 
 def map_dh_group(transform):
+    return _map(transform, DH_GROUPS, "dh", "DH Group")
 
-    transform_type = transform.get("transform_type")
-    transform_id = transform.get("transform_id")
-    key_length = transform.get("key_length")
-
-    group = DH_GROUPS.get(transform_id)
-
-    if group is None:
-        return unknown_transform(
-            transform_type,
-            transform_id,
-            key_length,
-            "dh",
-            "DH Group",
-        )
-
-    return {
-        "transform_type": transform_type,
-        "transform_id": transform_id,
-        "key_length": key_length,
-        "category": "dh",
-        "name": group["name"],
-        "status": group["status"],
-        "strength": group["strength"],
-        "security_notes": group["security_notes"],
-    }
-
-
-# ============================================================
-# Main Transform Mapper
-# ============================================================
 
 def map_transform(transform):
-    """
-    Convert a raw IKEv2 transform into a normalized
-    human-readable security representation.
-
-    IKEv2 transform types:
-
-        1 = Encryption
-        2 = PRF
-        3 = Integrity
-        4 = Diffie-Hellman
-        5 = ESN
-    """
+    """Convert a raw IKEv2 transform dict into a normalised representation."""
 
     if not isinstance(transform, dict):
         return {
@@ -514,54 +223,34 @@ def map_transform(transform):
             "name": "Invalid Transform",
             "status": "unknown",
             "strength": "undetermined",
-            "security_notes": (
-                "The transform data could not be parsed."
-            ),
+            "security_notes": "The transform data could not be parsed.",
         }
 
     transform_type = transform.get("transform_type")
 
-    # Type 1 = Encryption
     if transform_type == 1:
         return map_encryption(transform)
-
-    # Type 2 = PRF
     if transform_type == 2:
         return map_prf(transform)
-
-    # Type 3 = Integrity
     if transform_type == 3:
         return map_integrity(transform)
-
-    # Type 4 = Diffie-Hellman
     if transform_type == 4:
         return map_dh_group(transform)
 
-    # Type 5 = ESN
     if transform_type == 5:
         transform_id = transform.get("transform_id")
-
-        if transform_id == 0:
-            name = "No Extended Sequence Numbers"
-        elif transform_id == 1:
-            name = "Extended Sequence Numbers"
-        else:
-            name = f"Unknown ESN ({transform_id})"
-
+        names = {0: "No Extended Sequence Numbers",
+                 1: "Extended Sequence Numbers"}
         return {
             "transform_type": transform_type,
             "transform_id": transform_id,
             "key_length": transform.get("key_length"),
             "category": "esn",
-            "name": name,
-            "status": (
-                "recognized"
-                if transform_id in (0, 1)
-                else "unknown"
-            ),
+            "name": names.get(transform_id, f"Unknown ESN ({transform_id})"),
+            "status": "recognized" if transform_id in names else "unknown",
             "strength": "informational",
             "security_notes": (
-                "ESN controls whether extended sequence numbers "
+                "ESN controls whether 64-bit extended sequence numbers "
                 "are used by the IPsec SA."
             ),
         }
@@ -575,87 +264,46 @@ def map_transform(transform):
         "status": "unknown",
         "strength": "undetermined",
         "security_notes": (
-            "The transform type is not currently handled "
-            "by the security knowledge base."
+            "The transform type is not handled by the knowledge base."
         ),
     }
 
 
-# ============================================================
-# Map Multiple Transforms
-# ============================================================
-
 def map_transforms(transforms):
+    return [map_transform(t) for t in (transforms or [])
+            if isinstance(t, dict)]
 
-    if not transforms:
-        return []
-
-    return [
-        map_transform(transform)
-        for transform in transforms
-        if isinstance(transform, dict)
-    ]
-
-
-# ============================================================
-# Security Utility Functions
-# ============================================================
 
 def get_transform_strength(transform):
-
     if not isinstance(transform, dict):
         return "undetermined"
-
-    return transform.get(
-        "strength",
-        "undetermined",
-    )
+    return transform.get("strength", "undetermined")
 
 
 def is_legacy_transform(transform):
-
     return get_transform_strength(transform) == "legacy"
 
 
 def is_unknown_transform(transform):
-
     if not isinstance(transform, dict):
         return True
-
     return transform.get("status") == "unknown"
 
 
 def summarize_transforms(transforms):
+    summary = {"total": 0, "recognized": 0, "legacy": 0, "weak": 0,
+               "unknown": 0, "modern": 0, "undetermined": 0}
 
-    mapped = map_transforms(transforms)
-
-    summary = {
-        "total": len(mapped),
-        "recognized": 0,
-        "legacy": 0,
-        "unknown": 0,
-        "modern": 0,
-        "undetermined": 0,
-    }
-
-    for transform in mapped:
-
+    for transform in map_transforms(transforms):
+        summary["total"] += 1
         status = transform.get("status")
         strength = transform.get("strength")
 
         if status == "recognized":
             summary["recognized"] += 1
-
         if status == "unknown":
             summary["unknown"] += 1
-
-        if strength == "legacy":
-            summary["legacy"] += 1
-
-        elif strength == "modern":
-            summary["modern"] += 1
-
-        elif strength == "undetermined":
-            summary["undetermined"] += 1
+        if strength in ("legacy", "weak", "modern", "undetermined"):
+            summary[strength] += 1
 
     return summary

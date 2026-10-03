@@ -1,6 +1,8 @@
 from pathlib import Path
 from collections import Counter
-from scapy.all import rdpcap, IP, IPv6
+from scapy.all import rdpcap
+
+from app.analyzer.packet_utils import esp_bytes, ip_addresses
 
 
 def analyze_esp(file_path: str):
@@ -30,23 +32,16 @@ def analyze_esp(file_path: str):
     esp_packets = []
 
     for packet in packets:
-
-        is_esp = False
-
-        if IP in packet and packet[IP].proto == 50:
-            is_esp = True
-
-        elif IPv6 in packet and packet[IPv6].nh == 50:
-            is_esp = True
-
-        if is_esp:
-            esp_packets.append(packet)
+        raw = esp_bytes(packet)
+        if raw is not None:
+            esp_packets.append((packet, raw))
 
     if not esp_packets:
         return {
             "esp_detected": False,
             "packet_count": 0,
             "spis": [],
+            "unique_spis": [],
             "directions": {},
             "packet_size_statistics": {},
             "timing_statistics": {}
@@ -57,56 +52,23 @@ def analyze_esp(file_path: str):
     spis = []
     directions = Counter()
 
-    for packet in esp_packets:
+    for packet, raw in esp_packets:
 
         packet_sizes.append(len(packet))
 
         if hasattr(packet, "time"):
             timestamps.append(float(packet.time))
 
-        # --------------------------------------------------
-        # IP addresses
-        # --------------------------------------------------
+        source, destination = ip_addresses(packet)
 
-        if IP in packet:
-
-            source = packet[IP].src
-            destination = packet[IP].dst
-
+        if source is not None:
             directions[f"{source} -> {destination}"] += 1
 
-            # ESP header:
-            # SPI = first 4 bytes
-            # Sequence = next 4 bytes
-            raw = bytes(packet[IP].payload)
-
-        elif IPv6 in packet:
-
-            source = packet[IPv6].src
-            destination = packet[IPv6].dst
-
-            directions[f"{source} -> {destination}"] += 1
-
-            raw = bytes(packet[IPv6].payload)
-
-        else:
-            continue
-
+        # ESP header: SPI = first 4 bytes, sequence = next 4 bytes
         if len(raw) >= 8:
-
-            spi = int.from_bytes(
-                raw[0:4],
-                byteorder="big"
-            )
-
-            sequence = int.from_bytes(
-                raw[4:8],
-                byteorder="big"
-            )
-
             spis.append({
-                "spi": f"0x{spi:08x}",
-                "sequence": sequence
+                "spi": f"0x{int.from_bytes(raw[0:4], 'big'):08x}",
+                "sequence": int.from_bytes(raw[4:8], "big"),
             })
 
     # ------------------------------------------------------
