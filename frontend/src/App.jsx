@@ -19,7 +19,8 @@ import {
 
 import "./App.css";
 
-const API_BASE_URL = "http://localhost:8000";
+const API_BASE_URL =
+  "https://ai-powered-ipsec-vpn-protocol-analyzer.onrender.com";
 
 const PAGE_TITLES = {
   overview: "Overview",
