@@ -126,7 +126,7 @@ function App() {
             <Shield size={20} />
           </div>
           <div>
-            <h1>IPSecGuard</h1>
+            <h1>VEILRAY</h1>
             <span>IPsec traffic analyzer</span>
           </div>
         </div>
@@ -138,22 +138,7 @@ function App() {
           <NavItem icon={<History size={18} />} label="History" active={page === "history"} onClick={() => setPage("history")} />
         </nav>
 
-        <div className="sidebar-bottom">
-          <div className="system-status" role="status">
-            <span className={`status-dot ${isAnalyzing ? "busy" : ""}`} />
-            <div>
-              <strong>{isAnalyzing ? "Working" : "Ready"}</strong>
-              <small>
-                {stage === "uploading"
-                  ? "Uploading capture"
-                  : stage === "analyzing"
-                    ? "Reading packets"
-                    : "Waiting for a capture"}
-              </small>
-            </div>
-          </div>
-          <div className="version">SIH 26160 · v1.0</div>
-        </div>
+        
       </aside>
 
       <main className="main-content">
